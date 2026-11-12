@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mini RaceBox - GPS Timer</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: #121212;
+      color: #ffffff;
+      margin: 0;
+      padding: 20px;
+      text-align: center;
+    }
+    .card {
+      background: #1e1e1e;
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 15px;
+      box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+    }
+    .speed-display {
+      font-size: 4.5rem;
+      font-weight: bold;
+      color: #00e676;
+      margin: 10px 0;
+    }
+    .unit { font-size: 1.2rem; color: #aaa; }
+    .timer-display {
+      font-size: 2.5rem;
+      font-family: monospace;
+      color: #ffab00;
+      margin: 10px 0;
+    }
+    input, select, button {
+      width: 100%;
+      padding: 12px;
+      margin: 8px 0;
+      border-radius: 8px;
+      border: none;
+      font-size: 1rem;
+      box-sizing: border-box;
+    }
+    input, select {
+      background: #2c2c2c;
+      color: white;
+      border: 1px solid #444;
+    }
+    .btn-start { background: #00e676; color: #000; font-weight: bold; cursor: pointer; }
+    .btn-stop { background: #ff1744; color: #fff; font-weight: bold; cursor: pointer; }
+    .btn-send { background: #2979ff; color: #fff; font-weight: bold; cursor: pointer; }
+    .status { font-size: 0.9rem; color: #bbb; margin-top: 10px; }
+  </style>
+</head>
+<body>
+
+  <h2>🏁 Mini RaceBox Logger</h2>
+
+  <div class="card">
+    <div id="gpsStatus" class="status">Menunggu sinyal GPS...</div>
+    <div class="speed-display"><span id="speed">0</span> <span class="unit">km/h</span></div>
+    <div class="timer-display" id="timer">0.00 s</div>
+    <div>Jarak: <span id="distance">0</span> m | Top Speed: <span id="topSpeed">0</span> km/h</div>
+  </div>
+
+  <div class="card">
+    <input type="text" id="scriptUrl" placeholder="Paste URL Web App Apps Script di sini">
+    <input type="text" id="nama" placeholder="Nama Joki (misal: Andi)">
+    <input type="text" id="motor" placeholder="Spek Motor (misal: Beat 130cc)">
+    <select id="targetMode">
+      <option value="0-60">Tes Akselerasi: 0 - 60 km/h</option>
+      <option value="0-100">Tes Akselerasi: 0 - 100 km/h</option>
+      <option value="201m">Tes Drag: Jarak 201 Meter</option>
+    </select>
+
+    <button class="btn-start" id="btnStart" onclick="armSystem()">SIAP / ARM TIMER</button>
+    <button class="btn-stop" id="btnReset" onclick="resetSystem()" style="display:none;">RESET</button>
+    <button class="btn-send" id="btnSend" onclick="sendToSheets()" style="display:none;">KIRIM KE GOOGLE SHEETS</button>
+  </div>
+
+  <script>
+    let watchId = null;
+    let isArmed = false;
+    let isRunning = false;
+    let startTime = 0;
+    let timerInterval = null;
+    
+    let currentSpeed = 0;
+    let maxSpeed = 0;
+    let totalDistance = 0;
+    let lastCoords = null;
+    let finalTime = 0;
+
+    // 1. Mulai melacak GPS saat halaman dibuka
+    if ("geolocation" in navigator) {
+      watchId = navigator.geolocation.watchPosition(updateGPS, handleError, {
+        enableHighAccuracy: true,
+        maximumAge: 0,
+        timeout: 5000
+      });
+    } else {
+      document.getElementById("gpsStatus").innerText = "Browser tidak mendukung GPS!";
+    }
+
+    function updateGPS(position) {
+      const accuracy = Math.round(position.coords.accuracy);
+      document.getElementById("gpsStatus").innerText = `GPS Aktif (Akurasi: ±${accuracy}m)`;
+
+      // Konversi kecepatan dari m/s ke km/h
+      let speedMs = position.coords.speed || 0;
+      currentSpeed = Math.round(speedMs * 3.6);
+      if (currentSpeed < 2) currentSpeed = 0; // Filter noise saat diam
+
+      document.getElementById("speed").innerText = currentSpeed;
+
+      // Hitung jarak jika sedang berlari
+      if (isRunning && lastCoords) {
+        totalDistance += calculateDistance(
+          lastCoords.latitude, lastCoords.longitude,
+          position.coords.latitude, position.coords.longitude
+        );
+        document.getElementById("distance").innerText = Math.round(totalDistance);
+      }
+      lastCoords = position.coords;
+
+      // Update Top Speed
+      if (isRunning && currentSpeed > maxSpeed) {
+        maxSpeed = currentSpeed;
+        document.getElementById("topSpeed").innerText = maxSpeed;
+      }
+
+      // Logika Auto-Start saat motor mulai bergerak (> 3 km/h)
+      if (isArmed && !isRunning && currentSpeed >= 3) {
+        startRun();
+      }
+
+      // Logika Auto-Finish sesuai target
+      if (isRunning) {
+        const mode = document.getElementById("targetMode").value;
+        if (mode === "0-60" && currentSpeed >= 60) finishRun();
+        if (mode === "0-100" && currentSpeed >= 100) finishRun();
+        if (mode === "201m" && totalDistance >= 201) finishRun();
+      }
+    }
+
+    function armSystem() {
+      if (!document.getElementById("scriptUrl").value) {
+        alert("Masukkan URL Google Apps Script terlebih dahulu!");
+        return;
+      }
+      isArmed = true;
+      isRunning = false;
+      maxSpeed = 0;
+      totalDistance = 0;
+      document.getElementById("timer").innerText = "STANDBY...";
+      document.getElementById("btnStart").style.display = "none";
+      document.getElementById("btnReset").style.display = "block";
+    }
+
+    function startRun() {
+      isRunning = true;
+      isArmed = false;
+      startTime = performance.now();
+      timerInterval = setInterval(() => {
+        let elapsed = (performance.now() - startTime) / 1000;
+        document.getElementById("timer").innerText = elapsed.toFixed(2) + " s";
+      }, 30);
+    }
+
+    function finishRun() {
+      isRunning = false;
+      clearInterval(timerInterval);
+      finalTime = ((performance.now() - startTime) / 1000).toFixed(2);
+      document.getElementById("timer").innerText = finalTime + " s (FINISH)";
+      document.getElementById("btnSend").style.display = "block";
+    }
+
+    function resetSystem() {
+      isArmed = false;
+      isRunning = false;
+      clearInterval(timerInterval);
+      maxSpeed = 0;
+      totalDistance = 0;
+      document.getElementById("timer").innerText = "0.00 s";
+      document.getElementById("distance").innerText = "0";
+      document.getElementById("topSpeed").innerText = "0";
+      document.getElementById("btnStart").style.display = "block";
+      document.getElementById("btnReset").style.display = "none";
+      document.getElementById("btnSend").style.display = "none";
+    }
+
+    // 3. Kirim data ke Google Sheets via Apps Script
+    function sendToSheets() {
+      const url = document.getElementById("scriptUrl").value;
+      const btnSend = document.getElementById("btnSend");
+      btnSend.innerText = "MENGIRIM...";
+      btnSend.disabled = true;
+
+      const payload = {
+        nama: document.getElementById("nama").value || "Tanpa Nama",
+        motor: document.getElementById("motor").value || "-",
+        mode: document.getElementById("targetMode").value,
+        waktu: finalTime,
+        topSpeed: maxSpeed
+      };
+
+      // Menggunakan mode 'no-cors' agar tidak diblokir kebijakan CORS browser
+      fetch(url, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      })
+      .then(() => {
+        alert("Data berhasil dikirim ke Google Sheets!");
+        btnSend.innerText = "TERKIRIM ✔";
+      })
+      .catch(err => {
+        alert("Gagal mengirim data: " + err);
+        btnSend.innerText = "COBA LAGI";
+        btnSend.disabled = false;
+      });
+    }
+
+    // Rumus Haversine untuk menghitung jarak antar koordinat GPS (meter)
+    function calculateDistance(lat1, lon1, lat2, lon2) {
+      const R = 6371e3; // Radius bumi dalam meter
+      const φ1 = lat1 * Math.PI/180;
+      const φ2 = lat2 * Math.PI/180;
+      const Δφ = (lat2-lat1) * Math.PI/180;
+      const Δλ = (lon2-lon1) * Math.PI/180;
+      const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) +
+                Math.cos(φ1) * Math.cos(φ2) *
+                Math.sin(Δλ/2) * Math.sin(Δλ/2);
+      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+      return R * c;
+    }
+
+    function handleError(err) {
+      document.getElementById("gpsStatus").innerText = "Error GPS: " + err.message;
+    }
+  </script>
+</body>
+</html>
