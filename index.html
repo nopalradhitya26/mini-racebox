@@ -31,7 +31,7 @@
 <body>
 <div class="wrap">
   <header class="top">
-    <div><div class="brand">MINI <span>RACEBOX</span></div><div class="sub">GPS PERFORMANCE LOGGER</div></div>
+    <div><div class="brand">MINI <span>RACEBOX</span></div><div class="sub">GPS PERFORMANCE LOGGER • V2</div></div>
     <div id="connection" class="pill">● Memeriksa server</div>
   </header>
 
@@ -166,33 +166,126 @@
     };
     $("gpsStatus").textContent = messages[error.code] || "Terjadi kesalahan GPS.";
     $("gpsStatus").className = "status bad";
-    if (state.running) stopTest("Tes dihentikan karena GPS bermasalah.");
+    if (state.running || state.awaitingFix) stopTest("Tes dihentikan karena GPS bermasalah.");
   }
 
   function onPosition(pos) {
     const c = pos.coords;
-    const accuracy = c.accuracy || 9999;
-    $("gpsStatus").textContent = "GPS aktif • Akurasi ±" + Math.round(accuracy) + " meter";
+    const accuracy = Number(c.accuracy);
+    const fixTime = Number(pos.timestamp) || Date.now();
+
+    $("gpsStatus").textContent = "GPS aktif • Akurasi ±" +
+      (Number.isFinite(accuracy) ? Math.round(accuracy) : "?") + " meter";
     $("gpsStatus").className = "status " + (accuracy <= 15 ? "good" : "");
-    if (accuracy > 35) return;
 
-    const speed = c.speed != null && c.speed >= 0 ? c.speed * 3.6 : 0;
-    state.currentSpeed = speed;
-    if (speed > state.topSpeed) state.topSpeed = speed;
-
-    if (state.running) {
-      if (state.lastPosition) {
-        const segment = haversine(state.lastPosition,c);
-        // Abaikan loncatan GPS yang tidak masuk akal.
-        if (segment < 30 && segment > 0.2) state.distance += segment;
+    // Ignore inaccurate, invalid, or old fixes.
+    if (!Number.isFinite(accuracy) || accuracy > 35 ||
+        !Number.isFinite(c.latitude) || !Number.isFinite(c.longitude) ||
+        Math.abs(Date.now() - fixTime) > 10000) {
+      if (state.awaitingFix) {
+        $("testStatus").textContent = "Menunggu GPS lebih akurat (maksimal ±25 meter)...";
       }
-      state.lastPosition = c;
-      state.elapsed = (Date.now()-state.startedAt)/1000;
-      showMetrics();
-      if (state.distance >= state.target) finishTest();
-    } else {
-      showMetrics();
+      return;
     }
+
+    // The timer starts only after the first reasonably accurate GPS fix.
+    if (state.awaitingFix) {
+      if (accuracy > 25) {
+        $("testStatus").textContent = "GPS ditemukan, tetapi belum cukup akurat. Tunggu sebentar...";
+        return;
+      }
+      state.awaitingFix = false;
+      state.running = true;
+      state.startedAt = fixTime;
+      state.elapsed = 0;
+      state.distance = 0;
+      state.lastPosition = {
+        latitude: c.latitude,
+        longitude: c.longitude,
+        timestamp: fixTime
+      };
+      $("testStatus").textContent = "GPS stabil. Pengukuran dimulai!";
+      $("testStatus").className = "status good";
+      showMetrics();
+      return;
+    }
+
+    if (!state.running) {
+      const idleSpeed = Number.isFinite(c.speed) && c.speed >= 0 ? c.speed * 3.6 : 0;
+      state.currentSpeed = idleSpeed;
+      showMetrics();
+      return;
+    }
+
+    // During a run, discard weak fixes rather than adding noisy distance.
+    if (accuracy > 25) return;
+
+    const previous = state.lastPosition;
+    if (!previous) {
+      state.lastPosition = {
+        latitude: c.latitude,
+        longitude: c.longitude,
+        timestamp: fixTime
+      };
+      return;
+    }
+
+    const dt = (fixTime - previous.timestamp) / 1000;
+    if (!Number.isFinite(dt) || dt <= 0 || dt > 10) {
+      state.lastPosition = {
+        latitude: c.latitude,
+        longitude: c.longitude,
+        timestamp: fixTime
+      };
+      return;
+    }
+
+    const segment = haversine(previous, c);
+    const derivedSpeed = segment / dt;
+    // A GPS jump implying more than 120 m/s (432 km/h) is treated as an outlier.
+    if (!Number.isFinite(segment) || segment < 0 || derivedSpeed > 120) {
+      state.lastPosition = {
+        latitude: c.latitude,
+        longitude: c.longitude,
+        timestamp: fixTime
+      };
+      state.elapsed = Math.max(0, (fixTime - state.startedAt) / 1000);
+      showMetrics();
+      return;
+    }
+
+    const gpsSpeed = Number(c.speed);
+    state.currentSpeed = Number.isFinite(gpsSpeed) && gpsSpeed >= 0
+      ? gpsSpeed * 3.6
+      : derivedSpeed * 3.6;
+    state.topSpeed = Math.max(state.topSpeed, state.currentSpeed);
+
+    // Interpolate the final segment so distance/time stop at the selected target.
+    const remaining = Math.max(0, state.target - state.distance);
+    if (segment > 0 && segment >= remaining) {
+      const fraction = Math.min(1, remaining / segment);
+      state.distance = state.target;
+      state.elapsed = Math.max(0,
+        (previous.timestamp - state.startedAt) / 1000 + dt * fraction);
+      state.lastPosition = {
+        latitude: c.latitude,
+        longitude: c.longitude,
+        timestamp: fixTime
+      };
+      showMetrics();
+      finishTest();
+      return;
+    }
+
+    // Ignore tiny GPS jitter while retaining the latest timestamp/position.
+    if (segment >= 0.5) state.distance += segment;
+    state.lastPosition = {
+      latitude: c.latitude,
+      longitude: c.longitude,
+      timestamp: fixTime
+    };
+    state.elapsed = Math.max(0, (fixTime - state.startedAt) / 1000);
+    showMetrics();
   }
 
   function ensureGPS() {
@@ -208,7 +301,7 @@
   }
 
   function startTest() {
-    if (state.running) return;
+    if (state.running || state.awaitingFix) return;
     const rider = $("rider").value.trim(), bike = $("bike").value.trim(), cc = Number($("cc").value);
     const target = targetDistance();
     if (!rider || !bike || !Number.isFinite(cc) || cc <= 0) {
@@ -221,21 +314,33 @@
     }
     if (!ensureGPS()) return;
 
-    state.target = target; state.running = true; state.startedAt = Date.now();
-    state.elapsed = 0; state.distance = 0; state.topSpeed = 0; state.currentSpeed = 0; state.lastPosition = null; state.lastSaved = null;
+    if (state.watchId !== null) navigator.geolocation.clearWatch(state.watchId);
+    state.target = target;
+    state.running = false;
+    state.awaitingFix = true;
+    state.startedAt = 0;
+    state.elapsed = 0;
+    state.distance = 0;
+    state.topSpeed = 0;
+    state.currentSpeed = 0;
+    state.lastPosition = null;
+    state.lastSaved = null;
     $("saveBtn").disabled = true;
     $("startBtn").disabled = true;
-    $("testStatus").textContent = "Tes berjalan. Jaga HP tetap aman dan GPS aktif.";
-    $("testStatus").className = "status good";
+    $("testStatus").textContent = "Mencari GPS yang akurat. Timer belum dimulai...";
+    $("testStatus").className = "status";
     showMetrics();
 
-    state.watchId = navigator.geolocation.watchPosition(onPosition,gpsError,{
-      enableHighAccuracy:true, maximumAge:0, timeout:20000
+    state.watchId = navigator.geolocation.watchPosition(onPosition, gpsError, {
+      enableHighAccuracy:true,
+      maximumAge:0,
+      timeout:30000
     });
   }
 
   function stopTest(message) {
     state.running = false;
+    state.awaitingFix = false;
     if (state.watchId !== null) navigator.geolocation.clearWatch(state.watchId);
     state.watchId = null;
     $("startBtn").disabled = false;
@@ -244,7 +349,6 @@
 
   function finishTest() {
     if (!state.running) return;
-    state.elapsed = (Date.now()-state.startedAt)/1000;
     stopTest("Jarak tercapai. Hasil tes siap disimpan.");
     $("saveBtn").disabled = false;
     $("testStatus").className = "status good";
@@ -253,7 +357,7 @@
 
   function resetTest() {
     stopTest("");
-    state.elapsed=0; state.distance=0; state.topSpeed=0; state.currentSpeed=0; state.lastPosition=null; state.lastSaved=null;
+    state.awaitingFix=false; state.elapsed=0; state.distance=0; state.topSpeed=0; state.currentSpeed=0; state.lastPosition=null; state.lastSaved=null;
     $("saveBtn").disabled = true; $("testStatus").textContent = "Data tes direset.";
     $("testStatus").className = "status"; showMetrics();
   }
